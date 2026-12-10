@@ -28,7 +28,8 @@ jobs:
           s = open(p).read()
           s = s.replace("a.checked_mul(TICKS_PER_SECOND as i128)?;", "a * TICKS_PER_SECOND as i128;")
           s = s.replace("i.checked_mul(TICKS_PER_SECOND).map(Tick);", "Some(Tick(i * TICKS_PER_SECOND));")
-          s = s.replace(".ok().filter(|f| f.is_finite()).map(", ".ok().map(")
+          import re
+          s = re.sub(r"    let f = s\.parse::<f64>\(\)\.ok\(\)\?;.*?Some\(Tick::from_seconds_f64\(f\)\)\n", "    s.parse::<f64>().ok().map(Tick::from_seconds_f64)\n", s, flags=re.S)
           open(p, "w").write(s)
           PY
           git diff --stat
