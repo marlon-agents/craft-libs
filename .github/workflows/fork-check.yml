@@ -9,7 +9,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p craft-timeline --locked 2>&1 | tail -40
+      - name: Whole crate with the fix
+        run: |
+          set -o pipefail
+          cargo test -p craft-timeline --locked --features xml,otio,screen-testing 2>&1 | tee out.txt | tail -5
+          echo "=== lines about the new test and results ==="
+          grep -E "times_too_large|test result|FAILED|failed|panicked" out.txt || true
   without-fix:
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -27,6 +32,8 @@ jobs:
           open(p, "w").write(s)
           PY
           git diff --stat
-      - name: The new test must fail without the fix
+      - name: The new test without the fix
         run: |
-          if cargo test -p craft-timeline --locked times_too_large_for_ticks 2>&1 | tail -30; then echo "RESULT: passed without the fix (bad)"; fi
+          cargo test -p craft-timeline --locked --features xml,otio,screen-testing times_too_large 2>&1 | tee out.txt | tail -5
+          echo "=== lines about the new test and results ==="
+          grep -E "times_too_large|test result|FAILED|failed|panicked" out.txt || true
