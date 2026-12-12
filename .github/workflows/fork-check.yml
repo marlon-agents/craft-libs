@@ -163,7 +163,7 @@ jobs:
           +        let image = image::load_from_memory(&back.media[media]).unwrap().to_rgba8();
           +        let (pw, ph) = image.dimensions();
           +        if std::env::var_os("CRAFT_EXPORT_PROOF").is_some() {
-          +            std::fs::write(format!("proof-{name}.png"), &back.media[media]).unwrap();
+          +            std::fs::write(format!("proof-{name}.png"), back.media[media].as_slice()).unwrap();
           +        }
           +        assert_eq!(*image.get_pixel(pw * 19 / 22, ph * 7 / 24), pink, "{name}: the sibling is still to the right of the chart");
           +        assert!(
@@ -182,7 +182,7 @@ jobs:
         run: |
           cargo fmt --check -p wordcraft-engine
           CRAFT_EXPORT_PROOF=1 cargo test --locked -p wordcraft-engine --lib grouped_chart_exports_as_one_picture_with_its_sibling_in_place
-          for file in crates/engine/proof-*.png; do
+          for file in $(find . -maxdepth 4 -name "proof-group.*.png" -type f); do
             printf "PROOF_%s=" "$(basename "$file")"
             base64 -w0 "$file"
             printf "\n"
