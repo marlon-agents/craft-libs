@@ -5,152 +5,78 @@ on:
 permissions:
   contents: read
 jobs:
-  spending-copy:
+  test:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
-          repository: storytold/craft-anything
-          ref: 46ed8278a5bfaaf09c818c95bcdfd01e856014b2
+          repository: storytold/filmcraft
+          ref: c8f425c7b17d596c73b60b2f9e68e79a69dd67d4
           persist-credentials: false
       - name: Apply tested change
         run: |
           git apply <<'PATCH'
-          diff --git a/crates/ui-egui/src/first_run.rs b/crates/ui-egui/src/first_run.rs
-          index e5c6b6c..215f917 100644
-          --- a/crates/ui-egui/src/first_run.rs
-          +++ b/crates/ui-egui/src/first_run.rs
-          @@ -249,7 +249,7 @@ fn brain(app: &mut CraftApp, ui: &mut Ui) {
-           
-           /// The builds' limits, stored as the Settings defaults (Settings → Builds has the same two rows).
-           /// The spending limit counts only builds billed to an API key, so it is offered only for such a
-          -/// builder, or a coding agent that may use one (then checked between its turns, as the step says);
-          +/// builder, or a coding agent that may use one; the step explains whether its turns can be capped.
-           /// for another the step says its builds aren't counted, never that a limit holds them.
-           fn limits(app: &mut CraftApp, ui: &mut Ui) {
-               let t = Tokens::get(ui.ctx());
-          @@ -299,15 +299,16 @@ fn limits(app: &mut CraftApp, ui: &mut Ui) {
-                                       }
-                                   },
-                               );
-          -                    // A coding agent counts only when it uses a key, and is checked between its turns (R5.3).
-          +                    // A coding agent counts only when it uses a key (R5.3).
-                               if billing == Some(craft_anything_ai::Billing::AgentSignIn) {
-          -                        limit_note(
-          -                            ui,
-          -                            crate::i18n::trf(
-          -                                "{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.",
-          -                                &[("builder", &c.name)],
-          -                            ),
-          -                        );
-          +                        let supports_cap = craft_anything_ai::cli_agents::adapter_for(&c.model).budget_args(1.0).is_some();
-          +                        let keys = &[("builder", c.name.as_str())];
-          +                        let note = if supports_cap {
-          +                            crate::i18n::trf("{builder}'s builds count only when it uses an API key. Each turn is given the remaining project budget.", keys)
-          +                        } else {
-          +                            crate::i18n::trf("{builder}'s builds count only when it uses an API key. Its spending is then checked between its turns, so one turn may go over the limit.", keys)
-          +                        };
-          +                        limit_note(ui, note);
-                               }
-                           }
-                           Some(c) => limit_note(
-          @@ -584,24 +585,25 @@ mod tests {
-               }
-           
-               /// Only builds billed to an API key count against a spending limit, so Limits offers one only
-          -    /// for such a builder or a coding agent that may use one (saying one of its turns may go over),
-          +    /// for such a builder or a coding agent that may use one, explaining how the agent is limited,
-               /// says the others' builds aren't counted, and follows a builder changed after the step was visited.
-               #[test]
-               fn limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key() {
-                   let mut h = guide(FirstRunStep::Limits, egui::vec2(900.0, 900.0), 1.0);
-          -        let builder = |kind, base_url: Option<&str>| BackendConfig {
-          +        let builder = |kind, model: &str, base_url: Option<&str>| BackendConfig {
-                       name: "Fixture builder".to_owned(),
-                       kind,
-          -            model: "fixture-model".to_owned(),
-          +            model: model.to_owned(),
-                       base_url: base_url.map(str::to_owned),
-                       ssh_host: None,
-                       enabled: true,
-                   };
-                   let local = Some("http://127.0.0.1:11434/v1");
-          -        for (config, keyed) in [
-          -            (builder(BackendKind::AgentCli, None), true),
-          -            (builder(BackendKind::Anthropic, None), true),
-          -            (builder(BackendKind::OpenaiCompatible, local), false),
-          +        for (config, keyed, capped, warns) in [
-          +            (builder(BackendKind::AgentCli, "claude-code", None), true, true, false),
-          +            (builder(BackendKind::AgentCli, "codex", None), true, false, true),
-          +            (builder(BackendKind::Anthropic, "fixture-model", None), true, false, false),
-          +            (builder(BackendKind::OpenaiCompatible, "fixture-model", local), false, false, false),
-                   ] {
-                       let kind = config.kind;
-                       let app = h.state_mut();
-          @@ -614,7 +616,9 @@ mod tests {
-                       assert_eq!(offered, keyed, "{kind:?}");
-                       assert_eq!(not_counted, !keyed, "{kind:?}: a builder with no spending limit is told so, never shown one");
-                       let may_go_over = h.query_by_label_contains("one turn may go over").is_some();
-          -            assert_eq!(may_go_over, kind == BackendKind::AgentCli, "{kind:?}: only an agent checked between its turns says so");
-          +            let shows_cap = h.query_by_label_contains("Each turn is given the remaining project budget").is_some();
-          +            assert_eq!(may_go_over, warns, "{kind:?}: only an agent checked between its turns says so");
-          +            assert_eq!(shows_cap, capped, "{kind:?}: only an agent that can cap its turns says so");
-                   }
-               }
-           
-          diff --git a/crates/ui-egui/src/settings_ui.rs b/crates/ui-egui/src/settings_ui.rs
-          index ee15066..e6ec2fd 100644
-          --- a/crates/ui-egui/src/settings_ui.rs
-          +++ b/crates/ui-egui/src/settings_ui.rs
-          @@ -1597,7 +1597,7 @@ fn builds(app: &mut CraftApp, ui: &mut Ui) {
-               row(
-                   ui,
-                   "Spending limit for new projects",
-          -        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. A coding agent on an API key is checked between its turns, so one turn may go over; one run over SSH isn't checked. Each project keeps its own once created.",
-          +        "A build stops and asks once API keys were billed this much for it. Only builds billed to an API key count. An agent on an API key that accepts a budget gets what's left of the project limit for each turn. Other agents are checked between turns, so a turn may go over. Runs over SSH aren't checked. Each project keeps its own once created.",
-                   |ui| {
-                       let mut on = b.spending_limit_usd.is_some();
-                       if widgets::toggle(ui, &mut on, "Stop at a limit").changed() {
-          diff --git a/crates/ui-egui/tests/smoke.rs b/crates/ui-egui/tests/smoke.rs
-          index 6692014..d6cff6d 100644
-          --- a/crates/ui-egui/tests/smoke.rs
-          +++ b/crates/ui-egui/tests/smoke.rs
-          @@ -5929,6 +5929,20 @@ fn comfy_server() -> String {
-               url
+          diff --git a/crates/ui-egui/src/app/files.rs b/crates/ui-egui/src/app/files.rs
+          index 5096790..1bfc113 100644
+          --- a/crates/ui-egui/src/app/files.rs
+          +++ b/crates/ui-egui/src/app/files.rs
+          @@ -139,9 +139,12 @@ impl FilmcraftApp {
+                       }
+                       // File or Project panel ▸ Import Image Sequence: choose the first numbered still.
+                       "file.importImageSequence" => {
+          -                let params = json!({"bin": params.get("bin")});
+          +                let bin = params.get("bin").cloned();
+                           let request = PickRequest::open("import").filter(tl!("Media"), filmcraft_media::STILL_EXTENSIONS);
+          -                self.pick(request, move |app, picked| run_on_first(app, &picked, "file.importImageSequence", params))
+          +                self.pick(request, move |app, picked| {
+          +                    let bin = bin.unwrap_or_else(|| json!(app.import_bin().0));
+          +                    run_on_first(app, &picked, "file.importImageSequence", json!({"bin": bin}));
+          +                })
+                       }
+                       "file.saveAs" | "file.save" | "file.saveCopy" => {
+                           let suggested =
+          diff --git a/crates/ui-egui/tests/it/native_dialogs_ui.rs b/crates/ui-egui/tests/it/native_dialogs_ui.rs
+          index 267b088..0c19b22 100644
+          --- a/crates/ui-egui/tests/it/native_dialogs_ui.rs
+          +++ b/crates/ui-egui/tests/it/native_dialogs_ui.rs
+          @@ -585,3 +585,25 @@ fn a_pick_through_the_native_file_service_is_answered() {
+               assert_eq!(d.app().session.project.items.len(), before + 1, "and the picked file imported");
+               assert!(d.app().session.project.items.values().any(|item| item.name == "tone.wav"));
            }
-           
-          +#[test]
-          +fn builds_settings_distinguish_agents_that_can_cap_each_turn() {
-          +    let mut h = harness(|| {
-          +        let mut app = demo::app(demo::engine(Mode::Beginner, true));
-          +        app.state.settings_open = true;
-          +        app.state.settings_tab = craft_anything_ui_egui::state::SettingsTab::Builds;
-          +        app
-          +    });
-          +    h.run_steps(3);
-          +    h.get_by_label("Spending limit for new projects");
-          +    h.query_by_label_contains("that accepts a budget gets what's left of the project limit for each turn").expect("Settings describes capped turns");
-          +    h.query_by_label_contains("Other agents are checked between turns, so a turn may go over").expect("Settings describes uncapped turns");
-          +}
           +
-           /// A number box on Builds is as tall as the buttons, drop-downs and fields beside it, and every
-           /// one of them is the same width, so the column lines up.
-           #[test]
+          +#[test]
+          +fn file_menu_image_sequence_import_uses_the_shown_bin() {
+          +    let dir = tempfile::tempdir().unwrap();
+          +    for n in 1..=3 {
+          +        image::RgbaImage::from_pixel(16, 9, image::Rgba([n * 40, 0, 0, 255])).save(dir.path().join(format!("plate_{n:03}.png"))).unwrap();
+          +    }
+          +    let mut d = Driver::new();
+          +    let bin = d.exec("file.newBin", json!({"name": "Frames"}))["bin"].as_u64().unwrap();
+          +    d.ok("ui.menu.invoke", json!({"id": "projectPanel.openBin", "params": {"bin": bin, "how": "inPlace"}}));
+          +    let requests = d.files.requests().len();
+          +    let before = d.app().session.project.items.len();
+          +    d.ok("ui.menu.invoke", json!({"id": "file.importImageSequence", "params": {}}));
+          +    d.wait_until("image sequence picker", |d| d.files.requests().len() > requests);
+          +    d.answer(Picked::Paths(vec![dir.path().join("plate_001.png")]));
+          +    d.wait_until("image sequence imported", |d| d.app().session.project.items.len() > before);
+          +    let project = &d.app().session.project;
+          +    let [filmcraft_project::BinEntry::Item(id)] = project.root.find_bin(filmcraft_project::BinId(bin)).unwrap().children.as_slice() else {
+          +        panic!("the imported image sequence belongs to the shown bin");
+          +    };
+          +    assert_eq!(project.item(*id).unwrap().as_media().unwrap().info.kind, filmcraft_media::MediaKind::ImageSequence);
+          +}
           PATCH
       - name: Check formatting
-        run: cargo fmt --check -p craft-anything-ui-egui
-      - name: Test both spending limits screens
+        run: cargo fmt --check -p filmcraft-ui-egui
+      - name: Run focused regression test
+        run: cargo test --locked -p filmcraft-ui-egui --test it file_menu_image_sequence_import_uses_the_shown_bin
+      - name: Confirm regression on the previous code
         run: |
-          cargo test --locked -p craft-anything-ui-egui --lib limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key
-          cargo test --locked -p craft-anything-ui-egui --test smoke builds_settings_distinguish_agents_that_can_cap_each_turn
-      - name: Confirm regressions on the previous code
-        run: |
-          cd crates/ui-egui/src
-          python3 -c 'from pathlib import Path; import subprocess; p=Path("first_run.rs"); source=p.read_text(); old=subprocess.check_output(["git","show","HEAD:crates/ui-egui/src/first_run.rs"]).decode(); marker="#[cfg(test)]\nmod tests"; p.write_text(old.split(marker,1)[0]+marker+source.split(marker,1)[1])'
-          git restore -- settings_ui.rs
-          cd ../../..
-          if cargo test --locked -p craft-anything-ui-egui --lib limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key > baseline1.log 2>&1; then exit 1; fi
-          grep -E 'limits_offer_a_spending_limit_only_for_a_builder_billed_to_an_api_key.*FAILED' baseline1.log
-          if cargo test --locked -p craft-anything-ui-egui --test smoke builds_settings_distinguish_agents_that_can_cap_each_turn > baseline2.log 2>&1; then exit 1; fi
-          grep -E 'builds_settings_distinguish_agents_that_can_cap_each_turn.*FAILED' baseline2.log
+          git restore -- crates/ui-egui/src/app/files.rs
+          if cargo test --locked -p filmcraft-ui-egui --test it file_menu_image_sequence_import_uses_the_shown_bin > baseline.log 2>&1; then
+            cat baseline.log
+            exit 1
+          fi
+          cat baseline.log
+          grep -E 'file_menu_image_sequence_import_uses_the_shown_bin.*FAILED' baseline.log
