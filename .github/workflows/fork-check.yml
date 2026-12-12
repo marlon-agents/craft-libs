@@ -160,7 +160,7 @@ jobs:
           +        if name.ends_with("html") {
           +            assert_eq!(alt, "Quarterly units chart");
           +        }
-          +        let image = image::load_from_memory(&back.media[*media]).unwrap().to_rgba8();
+          +        let image = image::load_from_memory(&back.media[media]).unwrap().to_rgba8();
           +        let (pw, ph) = image.dimensions();
           +        assert_eq!(*image.get_pixel(pw * 19 / 22, ph * 7 / 24), pink, "{name}: the sibling is still to the right of the chart");
           +        assert!(
@@ -190,3 +190,169 @@ jobs:
           tail -50 baseline.log
           grep -F 'a grouped chart must export as one picture' baseline.log
           grep -E "$test.*FAILED" baseline.log
+  legacy-fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: marlon-agents/wordcraft
+          ref: 16925f606921c9a71339554dd3d108f8b5f5f108
+          persist-credentials: false
+      - name: Apply the legacy DOCX fix
+        run: |
+          git apply <<'PATCH'
+          diff --git a/crates/engine/src/cmd/review/comments.rs b/crates/engine/src/cmd/review/comments.rs
+          index 930b8f7..2119e6e 100644
+          --- a/crates/engine/src/cmd/review/comments.rs
+          +++ b/crates/engine/src/cmd/review/comments.rs
+          @@ -82,50 +82,61 @@ pub(super) fn reply(s: &mut Session, v: &Value) -> CmdResult {
+               Ok(json!({"id": id}))
+           }
+           
+          -/// Anchors a reply over the range of the comment that started its thread, as Word writes it: the
+          -/// reply's start marker just after the parent's start, its end marker just after the parent's end
+          -/// (#10212). Word does not show a reply whose anchor is missing from the story.
+          +/// Anchor the new reply beside its closest anchored parent. Older documents could keep the
+          +/// parent's comment text and parent link without either marker. Restore those missing anchors
+          +/// in this thread before adding the new reply; otherwise Word drops the older reply on save.
+           fn anchor_reply(s: &mut Session, parent: u32, id: u32) -> Result<(), CmdError> {
+          -    let props = Default::default();
+          +    let mut pending = vec![id];
+          +    let mut seen = BTreeSet::new();
+          +    let mut ancestor = Some(parent);
+          +    let positions = reply_anchor_positions(s);
+          +    while let Some(parent) = ancestor.filter(|id| seen.insert(*id)) {
+          +        let Some(comment) = s.doc.comments.get(&parent) else { break };
+          +        match positions.get(&parent) {
+          +            Some((Some(start), Some(end))) if start.story == end.story => {
+          +                return insert_reply_anchors(s, &pending, start.clone(), end.clone());
+          +            }
+          +            None => pending.push(parent),
+          +            _ => {} // Do not duplicate or move an anchor that is already present.
+          +        }
+          +        ancestor = comment.parent;
+          +    }
+          +    Ok(())
+          +}
+          +
+          +/// A comment's two marks can be in different paragraphs or in a hidden story.
+          +fn reply_anchor_positions(s: &Session) -> BTreeMap<u32, (Option<Pos>, Option<Pos>)> {
+               let width = wordcraft_doc::para::OBJ.len_utf8();
+          -    // Find both of the parent's markers first: a comment over several paragraphs keeps them in
+          -    // different ones.
+          -    let mut start: Option<Pos> = None;
+          -    let mut end: Option<Pos> = None;
+          -    // A reply can be added by ID even when the comment's header or other story is hidden.
+          -    // Search stored document stories, but not the comments' own text.
+          +    let mut positions = BTreeMap::<u32, (Option<Pos>, Option<Pos>)>::new();
+               let stories = std::iter::once(StoryRef::Body)
+                   .chain(s.doc.parts.iter().filter(|(_, part)| part.kind != PartKind::Comment).map(|(&id, _)| StoryRef::Part(id)));
+          -    let stories: Vec<_> = stories.collect();
+          -    'find: for story in stories {
+          +    for story in stories {
+                   for path in s.doc.para_paths(story) {
+                       let Some(para) = s.doc.para(story, &path) else { continue };
+                       for o in para.object_offsets() {
+          -                match para.object_at(o) {
+          -                    Some(InlineObject::CommentStart { id: x }) if *x == parent && start.is_none() => {
+          -                        start = Some(Pos { story, path: path.clone(), off: o + width });
+          -                    }
+          -                    Some(InlineObject::CommentEnd { id: x }) if *x == parent && end.is_none() => {
+          -                        end = Some(Pos { story, path: path.clone(), off: o + width });
+          -                    }
+          -                    _ => {}
+          +                let slot = match para.object_at(o) {
+          +                    Some(InlineObject::CommentStart { id }) => &mut positions.entry(*id).or_default().0,
+          +                    Some(InlineObject::CommentEnd { id }) => &mut positions.entry(*id).or_default().1,
+          +                    _ => continue,
+          +                };
+          +                if slot.is_none() {
+          +                    *slot = Some(Pos { story, path: path.clone(), off: o + width });
+                           }
+                       }
+          -            if start.is_some() && end.is_some() {
+          -                break 'find;
+          -            }
+                   }
+               }
+          -    let mut marks: Vec<(Pos, InlineObject)> = Vec::new();
+          -    if let Some(at) = end {
+          -        marks.push((at, InlineObject::CommentEnd { id }));
+          -    }
+          -    if let Some(at) = start {
+          -        marks.push((at, InlineObject::CommentStart { id }));
+          -    }
+          -    // In one paragraph the later position goes first, so the first insertion can't move the second.
+          -    if marks.len() == 2 && marks[0].0.story == marks[1].0.story && marks[0].0.path == marks[1].0.path && marks[0].0.off < marks[1].0.off {
+          -        marks.swap(0, 1);
+          +    positions
+          +}
+          +
+          +fn insert_reply_anchors(s: &mut Session, ids: &[u32], start: Pos, end: Pos) -> Result<(), CmdError> {
+          +    let props = Default::default();
+          +    let width = wordcraft_doc::para::OBJ.len_utf8();
+          +    let starts = ids.iter().copied().map(|id| (start.clone(), InlineObject::CommentStart { id }));
+          +    let ends = ids.iter().copied().map(|id| (end.clone(), InlineObject::CommentEnd { id }));
+          +    // Insert all marks at the later position first, so an earlier insertion cannot move it.
+          +    let mut marks = ends.chain(starts).collect::<Vec<_>>();
+          +    if start.path == end.path && end.off < start.off {
+          +        marks.rotate_left(ids.len());
+               }
+               for (at, object) in marks {
+                   s.doc.insert_object(&at, object, &props)?;
+          diff --git a/crates/engine/src/cmd/review/tests.rs b/crates/engine/src/cmd/review/tests.rs
+          index ba1978e..450da2a 100644
+          --- a/crates/engine/src/cmd/review/tests.rs
+          +++ b/crates/engine/src/cmd/review/tests.rs
+          @@ -2543,3 +2543,42 @@ fn new_comment_keeps_comments_pane_closed_when_balloons_show() {
+               inline.run("review.newComment", &json!({})).unwrap();
+               assert!(inline.view.comments_pane, "Inline mode opens the Comments pane so the comment has a box");
+           }
+          +
+          +/// Old documents could store a reply and its parent link without body markers.
+          +#[test]
+          +fn a_reply_to_an_old_unanchored_reply_keeps_the_threads_range_in_docx() {
+          +    use wordcraft_doc::StoryRef;
+          +    use wordcraft_doc::para::{InlineObject, OBJ};
+          +    let mut s = Session::new(Document::new());
+          +    s.view.proofing = false;
+          +    s.run("document.setText", &json!({"text": "The final schedule is ready."})).unwrap();
+          +    s.run("select.text", &json!({"text": "final schedule"})).unwrap();
+          +    let root = s.run("review.newComment", &json!({"text": "Is this final?"})).unwrap()["id"].as_u64().unwrap() as u32;
+          +    let old = s.run("review.reply", &json!({"id": root, "text": "Yes, it is."})).unwrap()["id"].as_u64().unwrap() as u32;
+          +    let path = s.doc.para_paths(StoryRef::Body).remove(0);
+          +    let para = s.doc.para_mut(StoryRef::Body, &path).unwrap();
+          +    for off in para.object_offsets().into_iter().rev() {
+          +        if matches!(para.object_at(off), Some(InlineObject::CommentStart { id } | InlineObject::CommentEnd { id }) if *id == old) {
+          +            para.delete(off, off + OBJ.len_utf8()).unwrap();
+          +        }
+          +    }
+          +    let reopen = |s: &Session| wordcraft_docx::read(&wordcraft_docx::write(&s.doc).unwrap()).unwrap();
+          +    let mut s = Session::new(reopen(&s));
+          +    assert_eq!(s.doc.comments[&old].parent, Some(root));
+          +    assert!(!anchors(&s).contains(&(StoryRef::Body, old)), "this fixture is an old unanchored reply");
+          +
+          +    let new = s.run("review.reply", &json!({"id": old, "text": "Thank you."})).unwrap()["id"].as_u64().unwrap() as u32;
+          +    let s = Session::new(reopen(&s));
+          +    assert_eq!(s.doc.comments[&new].parent, Some(old));
+          +    let para = s.doc.para(StoryRef::Body, &path).unwrap();
+          +    for id in [old, new] {
+          +        assert!(
+          +            para.object_offsets().into_iter().any(|o| matches!(para.object_at(o), Some(InlineObject::CommentStart { id: x }) if *x == id)),
+          +            "reply {id} needs a start marker in the saved DOCX"
+          +        );
+          +        assert!(
+          +            para.object_offsets().into_iter().any(|o| matches!(para.object_at(o), Some(InlineObject::CommentEnd { id: x }) if *x == id)),
+          +            "reply {id} needs an end marker in the saved DOCX"
+          +        );
+          +    }
+          +}
+          PATCH
+      - name: Verify all review command tests
+        run: |
+          cargo fmt --check -p wordcraft-engine
+          cargo test --locked -p wordcraft-engine --lib cmd::review::tests
