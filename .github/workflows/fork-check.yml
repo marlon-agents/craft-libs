@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: storytold/wordcraft
-          ref: 8d1689a1adf9055bb97f42983b045b5a47626b0d
+          ref: 7374341f4754ab27e21ed29d8810944c40e3990b
           persist-credentials: false
       - name: Apply draft in the scratch run only
         run: |
@@ -105,7 +105,7 @@ jobs:
           index 3b78994..792d148 100644
           --- a/crates/engine/src/tests.rs
           +++ b/crates/engine/src/tests.rs
-          @@ -10712,6 +10712,71 @@ fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
+          @@ -10712,6 +10712,68 @@ fn html_and_rtf_exports_keep_a_docx_charts_appearance_in_place() {
                assert!(matches!(&back.body[1].as_para().unwrap().objects[0], InlineObject::Graphic { graphic, .. } if graphic.chart.is_some()));
            }
            
@@ -162,9 +162,6 @@ jobs:
           +        }
           +        let image = image::load_from_memory(&back.media[media]).unwrap().to_rgba8();
           +        let (pw, ph) = image.dimensions();
-          +        if std::env::var_os("CRAFT_EXPORT_PROOF").is_some() {
-          +            std::fs::write(format!("proof-{name}.png"), back.media[media].as_slice()).unwrap();
-          +        }
           +        assert_eq!(*image.get_pixel(pw * 19 / 22, ph * 7 / 24), pink, "{name}: the sibling is still to the right of the chart");
           +        assert!(
           +            image.enumerate_pixels().any(|(x, _, p)| x < pw * 2 / 3 && p[3] == 255 && p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]) > 30),
@@ -181,9 +178,15 @@ jobs:
       - name: Verify grouped chart export
         run: |
           cargo fmt --check -p wordcraft-engine
-          CRAFT_EXPORT_PROOF=1 cargo test --locked -p wordcraft-engine --lib grouped_chart_exports_as_one_picture_with_its_sibling_in_place
-          for file in $(find . -maxdepth 4 -name "proof-group.*.png" -type f); do
-            printf "PROOF_%s=" "$(basename "$file")"
-            base64 -w0 "$file"
-            printf "\n"
-          done
+          cargo test --locked -p wordcraft-engine --lib grouped_chart_exports_as_one_picture_with_its_sibling_in_place
+      - name: Confirm that the old export drops the group
+        run: |
+          git restore crates/engine/src/io_ext.rs
+          test=grouped_chart_exports_as_one_picture_with_its_sibling_in_place
+          if cargo test --locked -p wordcraft-engine --lib "$test" > baseline.log 2>&1; then
+            cat baseline.log
+            exit 1
+          fi
+          tail -50 baseline.log
+          grep -F 'a grouped chart must export as one picture' baseline.log
+          grep -E "$test.*FAILED" baseline.log
